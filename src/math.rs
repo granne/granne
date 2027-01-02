@@ -60,7 +60,70 @@ pub fn dot_product_and_squared_norms_i8(x: &[i8], y: &[i8]) -> (i32, i32, i32) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[target_feature(enable = "avx2")]
     unsafe fn compute_r_dx_dy_avx2(x: &[i8], y: &[i8]) -> (i32, i32, i32) {
-        compute_r_dx_dy_fallback(x, y)
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        #[inline(always)]
+        unsafe fn hsum_i32x4(v: __m128i) -> i32 {
+            let hi64 = _mm_unpackhi_epi64(v, v);
+            let sum64 = _mm_add_epi32(v, hi64);
+            let hi32 = _mm_shuffle_epi32(sum64, 0x01);
+            _mm_cvtsi128_si32(_mm_add_epi32(sum64, hi32))
+        }
+
+        let len = x.len().min(y.len());
+        let x_ptr = x.as_ptr();
+        let y_ptr = y.as_ptr();
+        let mut i = 0usize;
+
+        // Each i8 product fits in i16 ([-16256, 16384]), and vpmaddwd sums adjacent
+        // pairs into exact i32 lanes ([-32512, 32768]) without intermediate overflow.
+        let mut acc_r = _mm256_setzero_si256();
+        let mut acc_dx = _mm256_setzero_si256();
+        let mut acc_dy = _mm256_setzero_si256();
+
+        while i + 16 <= len {
+            let xv = _mm256_cvtepi8_epi16(_mm_loadu_si128(x_ptr.add(i) as *const __m128i));
+            let yv = _mm256_cvtepi8_epi16(_mm_loadu_si128(y_ptr.add(i) as *const __m128i));
+
+            acc_r = _mm256_add_epi32(acc_r, _mm256_madd_epi16(xv, yv));
+            acc_dx = _mm256_add_epi32(acc_dx, _mm256_madd_epi16(xv, xv));
+            acc_dy = _mm256_add_epi32(acc_dy, _mm256_madd_epi16(yv, yv));
+
+            i += 16;
+        }
+
+        let mut sum_r = _mm_add_epi32(_mm256_castsi256_si128(acc_r), _mm256_extracti128_si256(acc_r, 1));
+        let mut sum_dx = _mm_add_epi32(_mm256_castsi256_si128(acc_dx), _mm256_extracti128_si256(acc_dx, 1));
+        let mut sum_dy = _mm_add_epi32(_mm256_castsi256_si128(acc_dy), _mm256_extracti128_si256(acc_dy, 1));
+
+        if i + 8 <= len {
+            let xv = _mm_cvtepi8_epi16(_mm_loadl_epi64(x_ptr.add(i) as *const __m128i));
+            let yv = _mm_cvtepi8_epi16(_mm_loadl_epi64(y_ptr.add(i) as *const __m128i));
+
+            sum_r = _mm_add_epi32(sum_r, _mm_madd_epi16(xv, yv));
+            sum_dx = _mm_add_epi32(sum_dx, _mm_madd_epi16(xv, xv));
+            sum_dy = _mm_add_epi32(sum_dy, _mm_madd_epi16(yv, yv));
+
+            i += 8;
+        }
+
+        let mut r = hsum_i32x4(sum_r);
+        let mut dx = hsum_i32x4(sum_dx);
+        let mut dy = hsum_i32x4(sum_dy);
+
+        while i < len {
+            let xi = i32::from(*x_ptr.add(i));
+            let yi = i32::from(*y_ptr.add(i));
+            r += xi * yi;
+            dx += xi * xi;
+            dy += yi * yi;
+            i += 1;
+        }
+
+        (r, dx, dy)
     }
 
     #[inline(always)]
@@ -80,7 +143,7 @@ pub fn dot_product_and_squared_norms_i8(x: &[i8], y: &[i8]) -> (i32, i32, i32) {
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if is_x86_feature_detected!("avx2") {
+        if x.len().min(y.len()) >= 8 && is_x86_feature_detected!("avx2") {
             return unsafe { compute_r_dx_dy_avx2(x, y) };
         }
     }
@@ -193,5 +256,51 @@ mod tests {
 
             assert!((expected - dot_product_f32(&x, &y)).abs() < 0.000001f32);
         }
+    }
+
+    #[test]
+    fn dot_product_and_squared_norms_i8_matches_reference() {
+        fn ref_i64(x: &[i8], y: &[i8]) -> (i32, i32, i32) {
+            let (mut r, mut dx, mut dy) = (0i64, 0i64, 0i64);
+            for (&xi, &yi) in x.iter().zip(y.iter()) {
+                let (xi, yi) = (i64::from(xi), i64::from(yi));
+                r += xi * yi;
+                dx += xi * xi;
+                dy += yi * yi;
+            }
+            (r as i32, dx as i32, dy as i32)
+        }
+
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next_i8 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as i8
+        };
+
+        let mut dims: Vec<usize> = (0..=130).collect();
+        dims.extend_from_slice(&[200, 255, 256, 257, 300, 512]);
+
+        for d in dims {
+            let rx: Vec<i8> = (0..d).map(|_| next_i8()).collect();
+            let ry: Vec<i8> = (0..d).map(|_| next_i8()).collect();
+            assert_eq!(dot_product_and_squared_norms_i8(&rx, &ry), ref_i64(&rx, &ry));
+
+            // Boundary cases including i8::MIN (-128), i8::MAX (127), and zeros.
+            let mins = vec![-128i8; d];
+            let maxs = vec![127i8; d];
+            let zeros = vec![0i8; d];
+            assert_eq!(dot_product_and_squared_norms_i8(&mins, &mins), ref_i64(&mins, &mins));
+            assert_eq!(dot_product_and_squared_norms_i8(&mins, &maxs), ref_i64(&mins, &maxs));
+            assert_eq!(dot_product_and_squared_norms_i8(&maxs, &maxs), ref_i64(&maxs, &maxs));
+            assert_eq!(dot_product_and_squared_norms_i8(&zeros, &mins), ref_i64(&zeros, &mins));
+        }
+
+        // Mismatched slice lengths must match zip truncation.
+        let a: Vec<i8> = (0..37).map(|i| (i * 7 - 120) as i8).collect();
+        let b: Vec<i8> = (0..19).map(|i| (100 - i * 11) as i8).collect();
+        assert_eq!(dot_product_and_squared_norms_i8(&a, &b), ref_i64(&a, &b));
+        assert_eq!(dot_product_and_squared_norms_i8(&b, &a), ref_i64(&b, &a));
     }
 }

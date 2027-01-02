@@ -534,6 +534,7 @@ impl<Elements: ExtendableElementContainer> GranneBuilder<Elements> {
 
 trait Graph {
     fn get_neighbors(self: &Self, idx: usize) -> Vec<usize>;
+    fn get_neighbors_into(self: &Self, idx: usize, neighbors: &mut Vec<NeighborId>);
     fn len(self: &Self) -> usize;
 }
 
@@ -546,6 +547,11 @@ impl<'a> Graph for FixedWidthSliceVector<'a, NeighborId> {
             .collect()
     }
 
+    fn get_neighbors_into(self: &Self, idx: usize, neighbors: &mut Vec<NeighborId>) {
+        neighbors.clear();
+        neighbors.extend(self.get(idx).iter().copied().take_while(|&x| x != UNUSED));
+    }
+
     fn len(self: &Self) -> usize {
         self.len()
     }
@@ -554,6 +560,10 @@ impl<'a> Graph for FixedWidthSliceVector<'a, NeighborId> {
 impl<'a> Graph for MultiSetVector<'a> {
     fn get_neighbors(self: &Self, idx: usize) -> Vec<usize> {
         self.get(idx).iter().map(|&x| usize::try_from(x).unwrap()).collect()
+    }
+
+    fn get_neighbors_into(self: &Self, idx: usize, neighbors: &mut Vec<NeighborId>) {
+        self.get_into(idx, neighbors);
     }
 
     fn len(self: &Self) -> usize {
@@ -569,6 +579,11 @@ impl<'a> Graph for [parking_lot::RwLock<&'a mut [NeighborId]>] {
             .take_while(|&&x| x != UNUSED)
             .map(|&x| usize::try_from(x).unwrap())
             .collect()
+    }
+
+    fn get_neighbors_into(self: &Self, idx: usize, neighbors: &mut Vec<NeighborId>) {
+        neighbors.clear();
+        neighbors.extend(self[idx].read().iter().copied().take_while(|&x| x != UNUSED));
     }
 
     fn len(self: &Self) -> usize {
@@ -1008,6 +1023,7 @@ fn search_for_neighbors<Layer: Graph + ?Sized, Elements: ElementContainer>(
 
     let num_neighbors = 20; //layer.at(0).len();
     let mut visited = HashSet::with_capacity_and_hasher(max_search * num_neighbors, FxBuildHasher::default());
+    let mut neighbors = Vec::with_capacity(num_neighbors);
 
     let distance = elements.dist_to_element(entrypoint, goal);
 
@@ -1022,7 +1038,9 @@ fn search_for_neighbors<Layer: Graph + ?Sized, Elements: ElementContainer>(
 
         res.push((d, idx));
 
-        for neighbor_idx in layer.get_neighbors(idx) {
+        layer.get_neighbors_into(idx, &mut neighbors);
+        for &neighbor_id in &neighbors {
+            let neighbor_idx = usize::try_from(neighbor_id).unwrap();
             if visited.insert(neighbor_idx) {
                 let distance = elements.dist_to_element(neighbor_idx, goal);
 
