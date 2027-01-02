@@ -88,6 +88,69 @@ impl<'a> MultiSetVector<'a> {
     }
 }
 
+struct FastScalar;
+
+impl stream_vbyte::Decoder for FastScalar {
+    fn decode_quads(
+        control_bytes: &[u8],
+        encoded_nums: &[u8],
+        output: &mut [u32],
+        control_bytes_to_decode: usize,
+    ) -> (usize, usize) {
+        const MASKS: [u32; 4] = [0x0000_00ff, 0x0000_ffff, 0x00ff_ffff, 0xffff_ffff];
+        let limit = std::cmp::min(control_bytes.len(), control_bytes_to_decode);
+        let mut bytes_read = 0usize;
+        let mut nums_decoded = 0usize;
+
+        for &ctrl in &control_bytes[..limit] {
+            let out = &mut output[nums_decoded..nums_decoded + 4];
+            if bytes_read + 16 <= encoded_nums.len() {
+                let c0 = (ctrl & 0b11) as usize;
+                let c1 = ((ctrl >> 2) & 0b11) as usize;
+                let c2 = ((ctrl >> 4) & 0b11) as usize;
+                let c3 = ((ctrl >> 6) & 0b11) as usize;
+
+                let b0 = &encoded_nums[bytes_read..bytes_read + 4];
+                out[0] = u32::from_le_bytes([b0[0], b0[1], b0[2], b0[3]]) & MASKS[c0];
+                bytes_read += c0 + 1;
+
+                let b1 = &encoded_nums[bytes_read..bytes_read + 4];
+                out[1] = u32::from_le_bytes([b1[0], b1[1], b1[2], b1[3]]) & MASKS[c1];
+                bytes_read += c1 + 1;
+
+                let b2 = &encoded_nums[bytes_read..bytes_read + 4];
+                out[2] = u32::from_le_bytes([b2[0], b2[1], b2[2], b2[3]]) & MASKS[c2];
+                bytes_read += c2 + 1;
+
+                let b3 = &encoded_nums[bytes_read..bytes_read + 4];
+                out[3] = u32::from_le_bytes([b3[0], b3[1], b3[2], b3[3]]) & MASKS[c3];
+                bytes_read += c3 + 1;
+            } else {
+                for (lane, slot) in out.iter_mut().enumerate() {
+                    let code = ((ctrl >> (lane * 2)) & 0b11) as usize;
+                    let len = code + 1;
+                    *slot = if bytes_read + 4 <= encoded_nums.len() {
+                        let b = &encoded_nums[bytes_read..bytes_read + 4];
+                        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & MASKS[code]
+                    } else {
+                        let b = &encoded_nums[bytes_read..bytes_read + len];
+                        match len {
+                            1 => u32::from(b[0]),
+                            2 => u32::from(u16::from_le_bytes([b[0], b[1]])),
+                            3 => u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16),
+                            _ => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                        }
+                    };
+                    bytes_read += len;
+                }
+            }
+            nums_decoded += 4;
+        }
+
+        (nums_decoded, bytes_read)
+    }
+}
+
 fn decode_into(encoded_data: &[u8], decoded_nums: &mut Vec<u32>) {
     let count = encoded_data[0] as usize;
     decoded_nums.clear();
@@ -96,9 +159,7 @@ fn decode_into(encoded_data: &[u8], decoded_nums: &mut Vec<u32>) {
     if encoded_data.len() != count * ::std::mem::size_of::<u32>() {
         decoded_nums.resize(std::cmp::max(MIN_NUMBERS_TO_ENCODE, count), 0);
 
-        //let bytes_decoded = decode::<stream_vbyte::x86::Ssse3>(encoded_data, decoded_nums.len(),
-        // decoded_nums);
-        let bytes_decoded = decode::<Scalar>(encoded_data, decoded_nums.len(), decoded_nums);
+        let bytes_decoded = decode::<FastScalar>(encoded_data, decoded_nums.len(), decoded_nums);
 
         debug_assert_eq!(encoded_data.len(), bytes_decoded);
 
@@ -421,6 +482,64 @@ mod tests {
 
         for i in 0..loaded_vec.len() {
             assert!(loaded_vec.get(i).is_empty());
+        }
+    }
+
+    #[test]
+    fn fast_scalar_matches_stream_vbyte_scalar() {
+        let sample_for_width = |code: u8, lane: u32| -> u32 {
+            match code {
+                0 => (0x81 + lane * 17) & 0xff,
+                1 => 0x8102 + lane * 0x0305,
+                2 => 0x81_0203 + lane * 0x04_0507,
+                _ => 0x8102_0304 + lane * 0x0507_090b,
+            }
+        };
+
+        // Cover every 2-bit width combination across all 256 control bytes,
+        // exercising both the >=16-byte fast path and tail fallback paths.
+        for ctrl in 0u8..=255 {
+            let quad = [
+                sample_for_width(ctrl & 0b11, 0),
+                sample_for_width((ctrl >> 2) & 0b11, 1),
+                sample_for_width((ctrl >> 4) & 0b11, 2),
+                sample_for_width((ctrl >> 6) & 0b11, 3),
+            ];
+            for repeats in &[1usize, 2, 5] {
+                let mut input = Vec::with_capacity(repeats * 4);
+                for _ in 0..*repeats {
+                    input.extend_from_slice(&quad);
+                }
+                let mut encoded = vec![0u8; 5 * input.len()];
+                let encoded_len = encode::<Scalar>(&input, &mut encoded);
+                encoded.truncate(encoded_len);
+
+                let mut expected = vec![0u32; input.len()];
+                let mut actual = vec![0u32; input.len()];
+                let b_exp = decode::<Scalar>(&encoded, input.len(), &mut expected);
+                let b_act = decode::<FastScalar>(&encoded, input.len(), &mut actual);
+                assert_eq!(b_exp, b_act);
+                assert_eq!(expected, actual);
+                assert_eq!(input, actual);
+            }
+        }
+
+        // Also test MultiSetVector::get_into reuse across varying list sizes and byte widths.
+        let mut msv = MultiSetVector::new();
+        let cases: Vec<Vec<u32>> = vec![
+            (0..30).map(|i| i * 3).collect(),
+            vec![1, 300, 70_000, 20_000_000, 40_000_000, 40_000_001],
+            vec![],
+            vec![42],
+            vec![5, 5, 1000, 1000, 1_000_000],
+        ];
+        for c in &cases {
+            msv.push(c);
+        }
+        let mut buf = Vec::new();
+        for (i, expected) in cases.iter().enumerate() {
+            msv.get_into(i, &mut buf);
+            assert_eq!(expected, &buf);
         }
     }
 }

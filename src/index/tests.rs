@@ -565,6 +565,45 @@ fn append_elements() {
     }
 }
 
+#[test]
+fn get_neighbors_into_matches_get_neighbors() {
+    const DIM: usize = 32;
+    let elements: angular_int::Vectors = (0..120).map(|_| test_helper::random_vector(DIM)).collect();
+    let mut builder = GranneBuilder::new(
+        BuildConfig::default().num_neighbors(16).max_search(20),
+        elements.borrow(),
+    );
+    builder.build();
+
+    let mut file: File = tempfile::tempfile().unwrap();
+    builder.write_index(&mut file).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).unwrap();
+    let compressed = io::load_layers(&data[..]);
+
+    let mut scratch = Vec::new();
+    for layer in &builder.layers {
+        for i in 0..layer.len() {
+            layer.get_neighbors_into(i, &mut scratch);
+            let via_into: Vec<usize> = scratch.iter().map(|&x| usize::try_from(x).unwrap()).collect();
+            assert_eq!(layer.get_neighbors(i), via_into);
+        }
+    }
+
+    if let Layers::Compressed(layers) = compressed {
+        for layer in &layers {
+            for i in 0..layer.len() {
+                layer.get_neighbors_into(i, &mut scratch);
+                let via_into: Vec<usize> = scratch.iter().map(|&x| usize::try_from(x).unwrap()).collect();
+                assert_eq!(layer.get_neighbors(i), via_into);
+            }
+        }
+    } else {
+        panic!("Expected compressed layers");
+    }
+}
+
 /*
 #[test]
 fn append_elements_with_expected_size() {
